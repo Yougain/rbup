@@ -1,0 +1,1054 @@
+#!/usr/bin/env ruby
+
+
+require 'Yk/path_aux'
+#require 'Yk/debug2'
+
+IS_WIN = (ENV['OS'] =~ /Windows/i)
+
+RB = "/bin/rdiff-backup --api-version 201"
+
+#requires ssh expand_path sv
+
+USAGE =<<END
+As wrapper of rdiff-backup:
+  1) rbup                SOURCE* (REM_HOST [REMOVE_OLDER_THAN])+
+  2) rbup --remove       SOURCE* (REM_HOST  REMOVE_OLDER_THAN )+
+  3) rbup --restore      SOURCE   REM_HOST  -d DEST_DIR [-r RESTORE_TIME]
+  4) rbup --rlog         SOURCE*  REM_HOST+
+
+Initialize remote host
+  5) rbup --init         REM_HOST
+
+As wrapper of sv for daemontools with rwhen: (comming soon)
+  6) rbup --(add|change) SOURCE  (REM_HOST [REMOVE_OLDER_THAN])+ CRON_SCHEMA
+  7) rbup --delete       SOURCE
+  8) rbup --log          SOURCE
+  9) rbup --list
+
+Parameters:
+  * SOURCE  : wild card '*' available.
+  + : multiple hosts available.
+  REMOVE_OLDER_THAN, RESTORE_TIME: digit(H|M|D), H:hours, M:minutes, D:days
+
+Other options:
+  -h ORG_LOCAL_HOST
+
+END
+
+
+def printx (s)
+	print "rbup[#{$$}]: #{s}"
+end
+
+NOLOG_ =<<END
+Using rdiff-backup version
+Warning: Local version
+-----------------------------------------------------------------
+Detected abilities for source (read only) file system:
+  Access control lists
+  Extended attributes
+  Windows access control lists
+  Case sensitivity
+  Escape DOS devices
+  Mac OS X style resource forks
+  Mac OS X Finder information
+-----------------------------------------------------------------
+Unable to import
+Extended attributes not supported on filesystem
+POSIX ACLs not supported
+not supported by filesystem
+escape_dos_devices not required by filesystem
+-----------------------------------------------------------------
+Detected abilities for destination (read/write) file system:
+  Ownership changing
+  Hard linking
+  fsync() directories
+  Directory inc permissions
+  High-bit permissions
+  Symlink permissions
+  Extended filenames
+  Windows reserved filenames
+  Access control lists
+  Extended attributes
+  Windows access control lists
+  Case sensitivity
+  Escape DOS devices
+  Mac OS X style resource forks
+  Mac OS X Finder information
+-----------------------------------------------------------------
+Backup: must_escape_dos_devices
+END
+
+
+NOLOGR = [/by filesystem at/]
+
+
+NOLOGS = []
+NOLOG_.each_line do |ln|
+	NOLOGS.push ln.chomp!
+end
+
+
+def isNoLog (s)
+	NOLOGS.each do |e|
+		if s[0...e.size] == e
+			return true
+		end
+	end
+	NOLOGR.each do |e|
+		if s =~ e
+			return true
+		end
+	end
+	return false
+end
+
+
+require 'etc'
+require "fileutils"
+
+
+class RBupException < Exception
+	def initialize (msg)
+		super msg
+	end
+end
+
+
+def execRDiff
+	if (entry = Etc.getpwuid(Process.euid)) == nil
+		raise RBupException.new("cannot get username")
+	end
+	ag = " "
+	ARGV.each do |e|
+		ag += shellSQuotize(e) + " "
+	end
+	if entry.name != "rdiff_b"
+		exec("su rdiff_b -c " + shellSQuotize("#{$0} -u #{Process.euid} -g #{Process.egid} #{ag}"))
+	end
+end
+
+
+def shellSQuotize (arg, mode = true)
+	arg = arg.gsub('\'', '\'"\'"\'')
+	if mode
+		arg = "'" + arg + "'"
+	end
+	return arg
+end
+
+
+def shellDQuotize (arg, mode = true)
+	arg = arg.gsub('"', '"\'"\'"')
+	arg = arg.gsub('`', '\\\\' + 0x60.chr)
+#	arg = arg.gsub('$', '\$')
+#	arg = arg.gsub(';', '\;')
+#	arg = arg.gsub('(', '\(')
+#	arg = arg.gsub(')', '\)')
+	if mode
+		arg = '"' + arg + '"'
+	end
+	return arg
+end
+
+
+class UGFile
+	def initialize (uList, gList)
+		@uHash = Hash.new
+		@gHash = Hash.new
+		uList.each do |e|
+			arr = e.split /:/
+			@uHash[arr[0]] = arr[1]
+		end
+		gList.each do |e|
+			arr = e.split /:/
+			@gHash[arr[0]] = arr[1]
+		end
+		if !File.directory? "/var/tmp/rdiff_b"
+			Dir.mkdir "/var/tmp/rdiff_b"
+		end
+		@uFile = "/var/tmp/rdiff_b/#{$$}.uList"
+		@gFile = "/var/tmp/rdiff_b/#{$$}.gList"
+		begin
+			File.open @uFile, "w" do |w|
+				@uHash.each do |k, v|
+					w.write "#{k}:#{v}\n"
+				end
+			end
+			File.open @gFile, "w" do |w|
+				@gHash.each do |k, v|
+					w.write "#{k}:#{v}\n"
+				end
+			end
+			yield self
+		ensure
+			if File.exist? @uFile
+				FileUtils.rm(@uFile)
+			end
+			if File.exist? @gFile
+				FileUtils.rm(@gFile)
+			end
+		end
+	end
+	def current
+		if !$localBackup
+			uid = $cuid || Process.euid
+			gid = $cgid || Process.egid
+			curUID = [uid.to_s, Etc.getpwuid(uid).name]
+			curGID = [gid.to_s, Etc.getgrgid(gid).name]
+			cu = (@uHash[curUID[0]] || @uHash[curUID[1]] || "rdiff_b")
+			cg = (@gHash[curGID[0]] || @gHash[curGID[1]] || "rdiff_b")
+			"#{cu}:#{cg}"
+		else
+			"#{$cuid}:#{$cgid}"
+		end
+	end
+	def cmdline
+		" --user-mapping-file #{@uFile} --group-mapping-file #{@gFile} "
+	end
+end
+
+
+def getHostName (remHost = nil)
+	if remHost == "__local_backup"
+		return "__local_backup"
+	end
+	ret = nil
+	IO.popen("/bin/hostname") do |fr|
+		ret = fr.readline.chomp
+	end
+	if ret !~ /^localhost\b/
+		return ret
+	else
+		if remHost != nil
+			lns = []
+			IO.popen "ping #{remHost} -c 1" do |fr|
+				lns = fr.readlines
+			end
+			lns.each do |ln|
+				if ln =~ /from\s+([^\s]+)/
+					return $1
+				end
+			end
+		else
+			return "__local_backup"
+		end
+		RBupException.new("cannot get hostname")
+	end
+end
+
+
+def sudoExpandPath (arg)
+	sudo = IS_WIN ? "" : "sudo "
+	res = `#{sudo}/usr/local/bin/expand_path '#{arg}'`.chomp
+	if $?.to_i != 0
+		RBupException.new("'#{arg}' does not exist.")
+	end
+	return res
+end
+
+class RBup
+	class Target
+		attr :destDir
+		attr :destPort
+		attr :destHost
+		attr :remove
+		attr :src
+		attr :srcDir
+		attr :exList
+		attr :umList
+		attr :gmList
+		def Target.each (src, srcDir, dest, r, orgHost, exList, umList, gmList)
+			destHost, destPort, destDir, remove = nil, nil, nil, r
+			partOption = nil
+			if dest =~ /^(.*):(.*):(.*)$/
+				destHost, destPort, destDir = $1, $2, $3
+			elsif dest =~ /^(.*):(.*)$/
+				destHost, destPort, destDir = $1, 22, $2
+			else
+				destHost, destPort, destDir = nil, 22, dest
+			end
+			if destHost == nil || destHost == ""
+				destHost = "__local_backup"
+			end
+			if destDir == nil || destDir == ""
+				if srcDir == nil
+					destDir = src.clone
+					destDir.gsub! /\$/, "$$"
+					destDir.gsub! /\@/, "$~"
+					destDir.gsub! /\//, "@"
+					srcDir = src.clone
+					exList.each_index do |i|
+						if exList[i] !~ /^\//
+							exList[i] = src + "/" + exList[i]
+						end
+					end
+				else
+					destDir = srcDir.clone
+					exList.each_index do |i|
+						if exList[i] !~ /^\//
+							exList[i] = srcDir + "/" + exList[i]
+						end
+					end
+				end
+				if destDir =~ /^\/var\/tmp\/rdiff_b\/snap_mnt\//
+					destDir = "snap_mnt/#{$'}"
+				else
+					destDir = "root_dir/#{destDir}"
+				end
+				if orgHost == nil
+					destDir = "/home/rdiff_b/backup/#{getHostName(destHost)}/" + destDir
+				else
+					destDir = "/home/rdiff_b/backup/#{orgHost}/" + destDir
+				end
+			else
+				if srcDir == nil
+					srcDir = src
+				end
+			end
+			ret = Target.new(src, srcDir, destDir, destPort, destHost, remove, exList, umList, gmList)	
+			yield ret
+		end
+		def initialize (src, srcDir, destDir, destPort, destHost, remove, exList, umList, gmList)
+			@src = src
+			@srcDir = srcDir
+			@destDir = destDir
+			@destPort = destPort
+			@destHost = destHost
+			@remove = remove
+			@exList = exList
+			@umList = umList
+			@gmList = gmList
+		end
+	end
+	def srcDir
+		@srcDir
+	end
+	def getSrc
+		@src
+	end
+	def getExList l
+		l
+	end
+	def initialize (rbFunc, argv)
+		exflg = false
+		umflg = false
+		gmflg = false
+		exList = []
+		umList = []
+		gmList = []
+		tmpa = []
+		argv.each do |e|
+			if e == "\-\-exclude"
+				exflg = true
+				next
+			end
+			if exflg
+				exList.push e
+				exflg = false
+				next
+			end
+			if e == "\-\-usermap"
+				umflg = true
+				next
+			end
+			if umflg
+				umList.push e
+				umflg = false
+				next
+			end
+			if e == "\-\-groupmap"
+				gmflg = true
+				next
+			end
+			if gmflg
+				gmList.push e
+				gmflg = false
+				next
+			end
+			tmpa.push e
+		end
+		argv = tmpa
+		if argv[0] != '*'
+			@src = sudoExpandPath argv[0]
+		else
+			if rbFunc.respond_to? :nowild
+				raise BupException.new(USAGE)
+			end
+			@src = '*'
+		end
+		@targetList = []
+		i = 1
+		argList = []
+		orgHost = nil
+		if argv.size == 1
+			if srcDir == nil
+				@srcDir = @src
+			end
+			argList.push [@src, srcDir, nil, nil, getExList(exList), umList, gmList]
+		else
+			while i < argv.size
+				if argv[i] =~ /^\-h$/
+					i += 1
+					orgHost = argv[i + 1]
+					i += 1
+					next
+				elsif argv[i] =~ /^\-/
+					i += 2
+					next
+				end
+				dest = argv[i]
+				r = nil
+				if i + 1 < argv.size
+					if argv[i + 1] =~ /^(\d+)(h|m|d)$/i
+						case $2
+						when "d"
+							r = $1 + "D"
+						when "H"
+							r = $1 + "h"
+						else
+							r = argv[i + 1]
+						end
+						i += 1
+					end
+				else
+					if argv[i] =~ /^(\d+)(h|m|d)$/i
+						dest = nil
+						case $2
+						when "d"
+							r = $1 + "D"
+						when "H"
+							r = $1 + "h"
+						else
+							r = argv[i]
+						end
+					end
+				end
+				i += 1
+				if r == nil && rbFunc.respond_to?(:hasremove)
+					raise RBupException.new(USAGE)
+				end
+				argList.push [@src, srcDir, dest, r, getExList(exList), umList, gmList]
+			end
+			if argList.size > 1 && rbFunc.respond_to?(:nomulti)
+				raise RBupException.new(USAGE)
+			end
+		end
+		argList.each do |f|
+			Target.each(f[0], f[1], f[2], f[3], orgHost, f[4], f[5], f[6]) do |e|
+				@targetList.push(e)
+			end
+		end
+	end
+	def RBup.backquot
+		return '\'"\\\\\\`"\''
+	end
+	def RBup.semiColon
+		return '\'"\\\\\\;"\''
+	end
+	def RBup.leftBrace
+		return '\'"\\\\\\("\''
+	end
+	def RBup.rightBrace
+		return '\'"\\\\\\)"\''
+	end
+	def RBup.singleQuot
+		return '\'"\\\\\\\'"\''
+	end
+	def RBup.doubleQuot
+		return '\\\\\\"'
+	end
+	def RBup.doUtility (e, utility, util2 = nil)
+		src = e.src
+		destHost = e.destHost
+		destPort = e.destPort
+		destDir = e.destDir
+		cmd = nil
+		if destHost == "__local_backup"
+			cmd = "sudo /usr/bin/ionice -c3 #{RB} --force -v5 --print-statistics #{utility} #{destDir} #{util2} 2>&1"
+		else
+			subCmd = "sudo /usr/bin/ionice -c3 /usr/bin/rdiff-backup --api-version 201 server"
+			if !$rsh
+				sshCmd = "ssh -o \"ConnectTimeout 20\" -p #{destPort} -C %s #{shellDQuotize(subCmd)}"
+			else
+				sshCmd = "rsha %s #{shellDQuotize(subCmd)}"
+			end
+			suCmd = "su rdiff_b -c #{shellSQuotize(sshCmd)}"
+			cmd = "sudo /usr/bin/ionice -c3 #{RB} --force -v5 --print-statistics --remote-schema #{shellSQuotize(suCmd)} #{utility} rdiff_b@#{destHost}::#{destDir} #{util2} 2>&1"
+		end
+		if block_given?
+			IO.popen cmd do |fr|
+				fr.each_line do |ln|
+					yield ln
+				end
+			end
+		else
+			system cmd
+		end
+	end
+	def RBup.doRemove (e)
+		doUtility(e, "--remove-older-than #{e.remove} --force")
+	end
+	def RBup.doRLog (e)
+		doUtility(e, "--list-increment-sizes --force")
+	end
+	def RBup.doRestore (e, destDir, r)
+		doUtility(e, "-r #{r}", destDir) do |ln|
+			printx ln
+		end
+	end
+	def RBup.doBackup (e)
+		sudo = IS_WIN ? "" : "sudo /usr/bin/ionice -c3  "
+		src = e.srcDir
+		destHost = e.destHost
+		if destHost == "__local_backup"
+			$localBackup = true
+		end
+		destPort = e.destPort
+		destDir = e.destDir
+		umList = e.umList
+		gmList = e.gmList
+		exList = ""
+		e.exList.each do |ec|
+			exList += " --exclude '#{ec}' "
+		end
+		UGFile.new umList, gmList do |ugFile|
+			subCmd = "sudo /bin/mkdir -p #{destDir};sudo /bin/chown #{ugFile.current} #{destDir}"
+			dError = true
+			dError2 = false
+			cmd = ""
+			system "/bin/mkdir -p /var/tmp/rdiff_b/run"
+			dumDir = "/var/tmp/rdiff_b/rbup.dummy#{rand}"
+			res = 0
+			dHost = nil
+			if destHost != "__local_backup"
+				dHost = "rdiff_b@#{destHost}::"
+			else
+				dHost = ""
+			end
+			lockDir = "/var/tmp/rdiff_b/run/#{destHost}/#{destPort}/#{destDir}"
+			lockFile = "#{lockDir}/.__rdiff_b_lock"
+			system "mkdir -p #{lockDir}"
+			if !(lckFP = lockFile.try_lock_ex)
+				raise RBupException.new("destination `#{dHost}#{destDir}' is busy now.")
+			end
+			begin
+				system "touch #{lockFile}"
+				begin
+					while dError
+						suCmd = nil
+						if destHost != "__local_backup"
+							subCmd += ";sudo /usr/bin/ionice -c3 /usr/bin/rdiff-backup --api-version 201 server; sudo /usr/bin/ionice -c3 /bin/chown -R #{ugFile.current} '#{destDir}/rdiff-backup-data'"
+							if !$rsh
+								sshCmd = "ssh -o \"ConnectTimeout 20\" -p #{destPort} -C %s #{shellDQuotize(subCmd)}"
+							else
+								sshCmd = "rsha %s #{shellDQuotize(subCmd)}"
+							end
+							if !IS_WIN
+								suCmd = "--remote-schema " + shellSQuotize("su rdiff_b -c #{shellSQuotize(sshCmd)}")
+							else
+								suCmd = "--remote-schema " + shellSQuotize(sshCmd)
+							end
+						else
+							system subCmd
+							subCmd = ""
+							suCmd = ""
+						end
+						dError = false
+						if !dError2
+							printx "Starting rdiff-backup\n"
+							printx "Remote directory:#{dHost}#{destDir}\n"
+							#  
+							cmd = "#{sudo}#{RB} -v5 --force #{suCmd} backup --no-eas #{exList} #{ugFile.cmdline} #{src} #{dHost}#{destDir} 2>&1"
+						else
+							printx "Starting rdiff-backup with dummy directory\n"
+							system "mkdir -p #{dumDir}"
+							cmd = "#{sudo}#{RB} -v5 --force #{suCmd} backup --no-eas #{exList} #{ugFile.cmdline} #{dumDir} #{dHost}#{destDir} 2>&1"
+							dError2 = false
+							subCmd = "sudo /bin/mkdir -p #{destDir}; sudo /usr/bin/ionice -c3 /bin/chown #{ugFile.current} #{destDir}"
+							dError = true
+						end			
+						beforeFile = ""
+						res = -1
+						begin
+							noFlag = false
+							printx "executing #{cmd}\n"
+							IO.popen cmd do |fr|
+								fr.each_line do |ln|
+									if ln =~ /Fatal Error: Bad rdiff-backup-data dir on destination side/
+										sleep 1
+										dError = true
+										pcmd = shellSQuotize("@x = stat '#{destDir}'; print @x[9]")
+										subCmd = "LANG=c sudo /bin/mv #{destDir} #{destDir}~.\`perl -e #{pcmd}\`; sudo /bin/mkdir -p #{destDir} ; sudo /usr/bin/ionice -c 3 /bin/chown #{ugFile.current} #{destDir} "
+										dError2 = true
+									end
+									if !noFlag && (ln !~ /^Incrementing mirror file/ && ln !~ /^  File \".*\.py\"\, line \d+/ && ln !~ /^Executing/ && ln !~ /^Warning: No xauth/ && ln !~ /^\s*$/ && ln !~ /^Deleting increment/ && ln !~ /^Exception \'Socket error: AF_UNIX path too long\'/)
+#										ln.gsub! /#{Regexp.escape(destDir)}\//, "remote:"
+#										ln.gsub! /#{Regexp.escape(destDir)}/, "remote dir"
+										ln.gsub! /Processing changed file /, ""
+										if !isNoLog ln
+											printx ln
+										end
+									end
+									noFlag = false
+									if ln =~ /^  File \".*\.py\"\, line \d+/
+										noFlag = true
+									end
+								end
+							end
+							#if destHost == "__local_backup"
+							#	system "sudo chown -R #{ugFile.current} #{destDir}"
+							#end
+						rescue Interrupt => e
+							raise RBupException.new("rdiff-backup terminated by interrupt.\n")
+						rescue SignalException => e
+							raise RBupException.new("rdiff-backup terminated by #{e.to_s}\n")
+						end
+						res = $?.to_i
+						if beforeFile != ""
+							printx "transferred #{beforeFile}\n"
+						end
+					end
+				ensure
+					if File.exist? dumDir
+						system "rmdir #{dumDir} 2> /dev/null"
+					end
+				end
+				if res != 0
+					raise RBupException.new("rdiff-backup abnormally exit (#{res})")
+				else
+					printx "rdiff-backup has been completed normally.\n"
+					if e.remove != nil
+						RBup.doRemove(e)
+					end
+				end
+			ensure
+				lckFP.unlock
+				lockFile.unlink
+			end
+		end
+	end
+	def each
+		@targetList.each do |e|
+			yield e
+		end
+	end
+end
+
+
+class RBupLV < RBup
+	def initialize (rbFunc, argv, checked = false)
+		super rbFunc, argv
+		if !checked && !RBupLV.isLV?(getSrc)
+			raise RBupException.new("#{getSrc} is not a logical volume device")
+		end
+		@snapName = File.basename(getSrc) + ".snap_rbup"
+		@snapDev = File.dirname(getSrc) + "/" + @snapName
+	end
+	def getExList l
+		l.each_index do |i|
+			if l[i] =~ /^\//
+				l[i] = srcDir + l[i]
+			end
+		end
+	end
+	def srcDir
+		if getSrc != '*'
+			snapName = File.basename(getSrc) + ".snap_rbup"
+			snapDev = File.dirname(getSrc) + "/" + snapName
+			"/var/tmp/rdiff_b/snap_mnt#{snapDev}"
+		else
+			'*'
+		end
+	end
+	def self.create rbFunc, argv
+		obj = new rbFunc, argv, true
+		if !isLV?(obj.getSrc)
+			RBupDir.new rbFunc, argv
+		else
+			if obj.getSrc != RBupLV.getLVName(obj.getSrc)
+				s = File.expand_path obj.getSrc
+				argv.each_index do |i|
+					if File.expand_path(argv[i]) != s
+						argv[i] = s
+					end
+				end
+			end
+			self.new rbFunc, argv
+		end
+	end
+	def RBupLV.createList
+		@mList = Hash.new
+		Dir.each "/dev/mapper" do |d|
+			if File.symlink? d
+				@mList[d] = File.expand_path(File.readlink(d), "/dev/mapper")
+				@mList[@mList[d]] = d
+			end
+		end
+		@lvList = []
+		@lvConvList = Hash.new
+		@snapList = []
+		IO.popen 'sudo /usr/sbin/lvscan' do |fr|
+			fr.each_line do |ln|
+				if ln =~ /\/dev\/[^\s\"\']+\/[^\s\"\']*/
+					lvNames = [$&]
+					while (tmp = `sudo /usr/bin/readlink #{lvNames[-1]}`.chomp) != ""
+						if tmp =~ /^\.\.\//
+							tmp = File.dirname(File.dirname(lvNames[-1])) + "/" + $'
+						end
+						lvNames.push @mList[tmp]
+						lvNames.push tmp
+					end
+					lvNames.each do |e|
+						@lvConvList[e] = lvNames[0]
+					end
+					if ln =~ /Snapshot/
+						@snapList.unshift *lvNames
+					else
+						@lvList.push *lvNames
+					end
+				end
+			end
+		end
+	end
+	def RBupLV.isLV? (dev)
+		if @lvList == nil
+			createList
+		end
+		if @snapList.index(dev) != nil
+			raise RBupException.new("cannot backup snap volume, #{dev}")
+		end
+		return @lvList.include?(dev)
+	end
+	def RBupLV.getLVName (dev)
+		if @lvList == nil
+			createList
+		end
+		@lvConvList[dev]
+	end
+	def RBupLV.lvList
+		if @lvList == nil
+			createList
+		end
+		return @lvList
+	end
+	def RBupLV.snapList
+		if @lvList == nil
+			createList
+		end
+		return @snapList
+	end
+	def removeSnap
+		lns = nil
+		IO.popen "/bin/mount" do |fr|
+			lns = fr.readlines
+		end
+		lns.each do |ln|
+			if ln =~ /^[^\s]+/
+				if @snapDev == RBupLV.getLVName($&)
+					system "sudo /bin/umount #{@snapDev} > /dev/null 2> /dev/null"
+					if $?.to_i != 0
+						raise RBupException.new("cannot unmount #{@snapDev}")
+					else
+						printx "snap device, #{@snapDev} was successfully unmounted.\n"
+					end
+				end
+			end
+		end
+		system "sudo /usr/sbin/lvremove -f #{@snapDev} #> /dev/null 2> /dev/null"
+		if $?.to_i != 0
+			raise RBupException.new("cannot remove #{@snapDev}")
+		else
+			RBupLV.createList
+			printx "snap device, #{@snapDev} was successfully removed.\n"
+		end
+	end
+	def getLVSize
+		lns = []
+		IO.popen "sudo /usr/sbin/lvdisplay #{getSrc}" do |fr|
+			lns = fr.readlines
+		end
+		lns.each do |ln|
+			if ln =~ /^\s*Allocated LE\s+(\d+)/
+				return $1.to_i
+			end
+			if ln =~ /^\s*Current LE\s+(\d+)/
+				return $1.to_i
+			end
+		end
+		raise RBupException.new("cannot get extent for #{getSrc}")
+	end
+	def lvCreate (sz)
+		retr = true
+		while retr
+			retr = false
+			"sudo /usr/sbin/lvcreate #{getSrc} -s -n #{@snapName} -l#{sz} 2>&1".read_each_line_p do |ln|
+				if ln =~ /already exists/
+					retr = true
+				end
+			end
+			if retr
+				"sudo /usr/sbin/lvremove -f #{getSrc.dirname}/#{@snapName} # > /dev/null".system
+				if $?.to_i != 0
+					raise RBupException.new("cannot remove #{@snapDev}")
+				else
+					printx "snap device, #{@snapDev} successfully removed.\n"
+				end
+			end
+		end
+		if $?.to_i != 0
+			raise RBupException.new("cannot create #{@snapDev}")
+		else
+			printx "snap device, #{@snapDev} successfully created.\n"
+		end
+		RBupLV.createList
+	end
+	def mountSnap
+		system "mkdir -p /var/tmp/rdiff_b/snap_mnt/#{@snapDev} 2> /dev/null > /dev/null"
+		if $?.to_i != 0
+			raise RBupException.new("cannot create directory #{d}")
+		end
+		system "sudo /bin/mount #{@snapDev} /var/tmp/rdiff_b/snap_mnt/#{@snapDev} > /dev/null 2> /dev/null"
+		if $?.to_i != 0
+			system "sudo /bin/mount -t xfs -o ro,nouuid #{@snapDev} /var/tmp/rdiff_b/snap_mnt/#{@snapDev} > /dev/null 2> /dev/null"
+			if $?.to_i != 0
+				raise RBupException.new("cannot mount #{@snapDev}")
+			end
+		else
+			printx "snap device, #{@snapDev} successfully mounted on /var/tmp/rdiff_b/snap_mnt#{@snapDev}.\n"
+		end
+	end
+	def exec
+		if RBupLV.snapList.index(@snapDev) != nil
+			removeSnap
+		end
+		d = File.dirname("/var/tmp/rdiff_b/lock/#{@snapDev}")
+		system "mkdir -p #{d} 2> /dev/null > /dev/null"
+		if $?.to_i != 0
+			raise RBupException.new("cannot create directory #{d}")
+		end
+		if !lck = "/var/tmp/rdiff_b/lock/#{@snapDev}".try_lock_ex
+			raise RBupException.new("#{@snapDev} is now on backup")
+		end
+		begin
+			lvCreate((getLVSize / 40).to_i)
+			mountSnap
+			begin
+				@targetList.each do |e|
+					yield e
+
+				end
+			ensure
+				removeSnap
+			end
+		ensure
+			lck.unlock
+			"/var/tmp/rdiff_b/lock/#{@snapDev}".unlink
+		end
+	end
+end
+
+
+class RBupLVNomount < RBupLV
+	def initialize (rbFunc, argv, checked = false)
+		super rbFunc, argv, checked
+	end
+	def exec
+		@targetList.each do |e|
+			yield e
+		end
+	end
+end
+
+
+class RBupDir < RBup
+	def initialize (rbFunc, argv)
+		super rbFunc, argv
+	end
+	def exec
+		@targetList.each do |e|
+			yield e
+		end
+	end
+end
+
+
+class RBupFuncDirect
+	attr :mount
+	def initialize (argv)
+	end
+	def exec(e)
+		RBup.doBackup(e)
+	end
+end
+
+
+class RBupFuncRestore
+	attr :nomulti
+	attr :nowild
+	def initialize (argv)
+		argv2 = Array.new
+		hFlag = false
+		dFlag = false
+		rFlag = false
+		argv.each do |e|
+			if hFlag
+				hFlag = false
+				@orgHost = e
+				next
+			end
+			if dFlag
+				dFlag = false
+				@destDir = e
+				next
+			end
+			if rFlag
+				rFlag = false
+				@r = e
+				next
+			end
+			if e == "-h"
+				hFlag = true
+				next
+			elsif e == "-d"
+				dFlag = true
+				next
+			elsif e == "-r"
+				rFlag = true
+				next
+			end
+			argv2.push e
+		end
+		if @r ==nil
+			@r = "0D"
+		end
+		if @destDir == nil
+			raise RBupException.new(USAGE)
+		end
+	end
+	def exec (e)
+		RBup.doRestore(e, @destDir, @r)
+	end
+end
+
+
+class RBupFuncRemove
+	attr :hasremove
+	def initialize (argv)
+	end
+	def exec (e)
+		RBup.doRemove(e)
+	end
+end
+
+
+class RBupFuncRlog
+	def initialize (argv)
+	end
+	def exec (e)
+		RBup.doRLog(e)
+	end
+end
+
+O_EXPR = %{
+	a := argv// !~ /^\-/
+	(convName(a¯) ̿ ?!= "") = $‗
+	;; same as
+	;; (tmp = (convName(a¯) ?!= "")) = tmp
+}
+
+class RBupX
+	def initialize (argv, dfunc)
+		@rbFunc = eval("RBupFunc" + dfunc).new(argv)
+		if !@rbFunc.respond_to? :mount
+			@rbup = RBupLVNomount.create(@rbFunc, argv)
+		else
+			@rbup = RBupLV.create(@rbFunc, argv)
+		end
+	end
+	def exec
+		@rbup.exec do |e|
+			@rbFunc.exec(e)
+		end
+	end
+end
+
+
+def main
+	dfunc = nil
+	argv = []
+
+	uflg = false
+	gflg = false
+	ARGV.each do |e|
+		if e =~ /^\-\-(add|change|delete|list|restore|remove|rlog|init|initialize|initialization)$/
+			if dfunc != nil
+				raise RBupException.new(USAGE)
+			end
+			dfunc = $1
+		elsif e == "-u"
+			uflg = true
+		elsif uflg
+			uflg = false
+			if e =~ /^\d+$/
+				$cuid = e.to_i
+			else
+				tmp = Etc.getpwnam(e)
+				if !tmp
+					raise RBupException.new("cannot get username")
+				end
+				$cuid = tmp.uid
+			end
+		elsif e == "-g"
+			gflg = true
+		elsif e == "-r"
+			$rsh = true
+		elsif gflg
+			gflg = false
+			$cgid = e.to_i
+			if e =~ /^\d+$/
+				$cgid = e.to_i
+			else
+				$cgid = (Etc.getpwnam(e) || raise(RBupException.new("cannot get groupname"))).gid
+			end
+		else
+			argv.push e
+		end
+	end
+
+	if dfunc == nil
+		dfunc = "direct"
+	end
+	if dfunc == "init" || dfunc == "initialize" || dfunc == "initialization"
+		if argv.size > 0
+			exec "ssh rdiff_b@#{argv[0]} --install"
+		else
+			raise RBupException.new(USAGE)
+		end
+	end
+
+	if argv.size == 0
+		raise RBupException.new(USAGE)
+	end
+	
+	dfunc[0] = dfunc[0].chr.upcase
+	r = RBupX.new(argv, dfunc)
+	r.exec
+end
+
+
+begin
+	if !IS_WIN
+		execRDiff
+	end
+	main
+rescue RBupException => e
+	STDERR.write "#{e.to_s.chomp}\n"
+	exit 1
+end
+
+exit 0
+
+
+
